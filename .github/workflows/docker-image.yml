@@ -37,18 +37,37 @@ jobs:
           set -euo pipefail
 
           # 1. Fetch latest stable release from caddyserver/caddy (excludes pre-releases)
-          TAG=$(curl -fsSL \
+          RELEASE_JSON=$(curl -fsSL \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/caddyserver/caddy/releases/latest \
-            | jq -r '.tag_name // empty')
+            https://api.github.com/repos/caddyserver/caddy/releases/latest)
+
+          TAG=$(echo "$RELEASE_JSON" | jq -r '.tag_name // empty')
+          PUBLISHED_AT=$(echo "$RELEASE_JSON" | jq -r '.published_at // empty')
 
           VERSION="${TAG#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Unexpected Caddy release tag: '${TAG}'"
             exit 1
           fi
-          echo "Latest stable Caddy release: ${VERSION}"
+          echo "Latest stable Caddy release: ${VERSION} (published ${PUBLISHED_AT})"
+
+          # Enforce a 48-hour cooldown on scheduled runs to avoid compromised releases
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            if [[ -z "$PUBLISHED_AT" ]]; then
+              echo "::error::Missing published_at timestamp for Caddy ${VERSION}"
+              exit 1
+            fi
+            PUBLISHED_EPOCH=$(date -d "$PUBLISHED_AT" +%s)
+            NOW_EPOCH=$(date +%s)
+            AGE_SECONDS=$(( NOW_EPOCH - PUBLISHED_EPOCH ))
+            if (( AGE_SECONDS < 172800 )); then
+              HOURS_LEFT=$(( (172800 - AGE_SECONDS + 3599) / 3600 ))
+              echo "Caddy ${VERSION} is still within the 48-hour cooldown (~${HOURS_LEFT}h remaining). Skipping."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
 
           # 2. Check whether official Docker Hub images exist for this version
           check_tag() {
@@ -131,19 +150,21 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Login to Docker Hub
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
       - name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           platforms: linux/amd64,linux/arm64
