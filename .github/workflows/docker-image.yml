@@ -5,11 +5,130 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  schedule:
+    # Check daily at 06:00 UTC for new stable Caddy releases
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  docker:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.release.outputs.should_build }}
+      builder_image: ${{ steps.release.outputs.builder_image }}
+      base_image: ${{ steps.release.outputs.base_image }}
+      tags: ${{ steps.release.outputs.tags }}
+    steps:
+      - name: Check for new stable Caddy release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REPO: nicufrm/caddy-with-dns
+        run: |
+          set -euo pipefail
+
+          # 1. Fetch latest stable release from caddyserver/caddy (excludes pre-releases)
+          TAG=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/caddyserver/caddy/releases/latest \
+            | jq -r '.tag_name // empty')
+
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected Caddy release tag: '${TAG}'"
+            exit 1
+          fi
+          echo "Latest stable Caddy release: ${VERSION}"
+
+          # 2. Check whether official Docker Hub images exist for this version
+          check_tag() {
+            curl -s -o /dev/null -w "%{http_code}" "https://hub.docker.com/v2/repositories/$1/tags/$2"
+          }
+
+          CADDY_STATUS=$(check_tag "library/caddy" "${VERSION}")
+          BUILDER_STATUS=$(check_tag "library/caddy" "${VERSION}-builder")
+
+          if [[ "$CADDY_STATUS" == "200" && "$BUILDER_STATUS" == "200" ]]; then
+            BUILDER_IMAGE="caddy:${VERSION}-builder"
+            BASE_IMAGE="caddy:${VERSION}"
+            TAGS="${IMAGE_REPO}:latest,${IMAGE_REPO}:${VERSION}"
+          elif [[ "${{ github.event_name }}" == "schedule" ]]; then
+            echo "Official Docker Hub tags for Caddy ${VERSION} not published yet (caddy=${CADDY_STATUS}, builder=${BUILDER_STATUS}). Skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            echo "::warning::Official Docker Hub tags for Caddy ${VERSION} not ready yet; falling back to caddy:latest for manual/PR build."
+            BUILDER_IMAGE="caddy:builder"
+            BASE_IMAGE="caddy:latest"
+            TAGS="${IMAGE_REPO}:latest"
+          fi
+
+          # 3. For scheduled runs, skip if already built or if circuit breaker is tripped
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            OWN_STATUS=$(check_tag "${IMAGE_REPO}" "${VERSION}")
+            if [[ "$OWN_STATUS" == "200" ]]; then
+              echo "${IMAGE_REPO}:${VERSION} already exists on Docker Hub. Nothing to do."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [[ "$OWN_STATUS" != "404" ]]; then
+              echo "::error::Unexpected HTTP status ${OWN_STATUS} checking ${IMAGE_REPO}:${VERSION} on Docker Hub."
+              exit 1
+            fi
+
+            # Circuit breaker: pause scheduled builds if 2+ scheduled runs have failed
+            # since the last successful push or manual workflow_dispatch on main.
+            API_BASE="https://api.github.com/repos/${{ github.repository }}/actions/workflows/docker-image.yml/runs"
+
+            LAST_PUSH_SUCCESS=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API_BASE}?branch=main&event=push&status=success&per_page=1" \
+              | jq -r '.workflow_runs[0].created_at // "1970-01-01T00:00:00Z"')
+
+            LAST_DISPATCH_SUCCESS=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API_BASE}?branch=main&event=workflow_dispatch&status=success&per_page=1" \
+              | jq -r '.workflow_runs[0].created_at // "1970-01-01T00:00:00Z"')
+
+            LAST_MANUAL_SUCCESS="$LAST_PUSH_SUCCESS"
+            if [[ "$LAST_DISPATCH_SUCCESS" > "$LAST_MANUAL_SUCCESS" ]]; then
+              LAST_MANUAL_SUCCESS="$LAST_DISPATCH_SUCCESS"
+            fi
+
+            RECENT_FAILURES=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API_BASE}?branch=main&event=schedule&status=failure&per_page=5" \
+              | jq --arg since "$LAST_MANUAL_SUCCESS" '[.workflow_runs[] | select(.created_at > $since)] | length')
+
+            if [[ "$RECENT_FAILURES" -ge 2 ]]; then
+              echo "::warning::Skipping scheduled build for Caddy ${VERSION}: ${RECENT_FAILURES} scheduled runs have already failed since the last successful push/manual run. Fix the issue and run via push to main or workflow_dispatch to resume."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "builder_image=${BUILDER_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "base_image=${BASE_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+  docker:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,6 +137,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to Docker Hub
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -27,6 +147,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: nicufrm/caddy-with-dns:latest
-  
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: |
+            CADDY_BUILDER_IMAGE=${{ needs.check.outputs.builder_image }}
+            CADDY_IMAGE=${{ needs.check.outputs.base_image }}
+          tags: ${{ needs.check.outputs.tags }}
